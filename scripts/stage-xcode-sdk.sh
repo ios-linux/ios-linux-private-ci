@@ -24,7 +24,10 @@ for platform in iPhoneOS iPhoneSimulator MacOSX; do
   done
 done
 toolchain=Contents/Developer/Toolchains/XcodeDefault.xctoolchain
-paths+=("$toolchain/Info.plist" "$toolchain/usr/lib/swift")
+paths+=("$toolchain/usr/lib/swift")
+if [[ -f "$toolchain/Info.plist" ]]; then
+  paths+=("$toolchain/Info.plist")
+fi
 for subtree in lib/swift_static lib/clang include lib/swift-5.5/iphoneos \
   lib/swift-5.5/iphonesimulator lib/swift-6.2/iphoneos lib/swift-6.2/iphonesimulator; do
   path="$toolchain/usr/$subtree"
@@ -33,7 +36,10 @@ for subtree in lib/swift_static lib/clang include lib/swift-5.5/iphoneos \
   fi
 done
 export COPYFILE_DISABLE=1
-/usr/bin/time -p tar -cf - "${paths[@]}" | zstd -T2 -3 -o "$out/xcode-sdk-input.tar.zst"
+# xtool's slim builder skips prebuilt Swift modules. Linux Swift builds modules
+# from their interfaces. The build jobs have no use for debug symbol bundles.
+/usr/bin/time -p tar --exclude '*/prebuilt-modules' --exclude '*.dSYM' \
+  -cf - "${paths[@]}" | zstd -T3 -9 -o "$out/xcode-sdk-input.tar.zst"
 cd "$out"
 shasum -a 256 xcode-sdk-input.tar.zst | tee sdk.sha256
 bytes=$(stat -f %z xcode-sdk-input.tar.zst)
