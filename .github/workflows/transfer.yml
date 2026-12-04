@@ -1,0 +1,44 @@
+name: Private runner-to-runner transfer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Create a synthetic transfer payload
+        shell: bash
+        run: |
+          xcodebuild -version
+          mkdir -p "$RUNNER_TEMP/transfer"
+          cd "$RUNNER_TEMP/transfer"
+          printf '%s\n' 'synthetic macOS to Ubuntu transfer fixture' > fixture.txt
+          ln -s fixture.txt fixture-link.txt
+          tar -cf payload.tar fixture.txt fixture-link.txt
+          shasum -a 256 payload.tar > payload.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: private-synthetic-transfer
+          path: |
+            ${{ runner.temp }}/transfer/payload.tar
+            ${{ runner.temp }}/transfer/payload.sha256
+          retention-days: 1
+          if-no-files-found: error
+  receiver:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: private-synthetic-transfer
+      - name: Assert payload integrity and symlink preservation
+        shell: bash
+        run: |
+          sha256sum --check payload.sha256
+          mkdir payload
+          tar -xf payload.tar -C payload
+          test -L payload/fixture-link.txt
+          grep -Fx 'synthetic macOS to Ubuntu transfer fixture' payload/fixture-link.txt
