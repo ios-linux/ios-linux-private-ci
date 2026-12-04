@@ -1,0 +1,96 @@
+name: Ubuntu SDK builds from installed Xcode 27.2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.repository.private
+    runs-on: xcode-27
+    timeout-minutes: 8
+    outputs:
+      sdk-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - name: Stage SDKs, Swift resources and platform descriptors
+        shell: bash
+        run: bash scripts/stage-xcode-sdk.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: sdk-input
+          path: ${{ runner.temp }}/input
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Remove staged files
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/input"
+  build:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [xtool, xcross]
+    env:
+      TOOL: ${{ matrix.tool }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          path: private-ci
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: ios-linux/ios-linux-qualification
+          ref: 29409c7ea52c94e1e658ab3320e749ea2f60c92e
+          path: qualification
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: sdk-input
+          path: ${{ runner.temp }}/input
+      - name: Verify the transfer and unpack SDK inputs
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/input"
+          trap 'rm -rf "$RUNNER_TEMP/input"' EXIT
+          sha256sum --check sdk.sha256
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/qualification
+          mkdir /mnt/qualification/Xcode.app
+          /usr/bin/time -p tar --zstd -xf xcode-sdk-input.tar.zst -C /mnt/qualification/Xcode.app
+      - name: Select Swift 6.4.3 for Linux
+        shell: bash
+        run: |
+          if swift --version | grep -q '^Swift version 6\.4\.3 '; then
+            exit 0
+          fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz -o swiftly.tar.gz
+          tar -xzf swiftly.tar.gz
+          ./swiftly init --skip-install --quiet-shell-followup --assume-yes
+          source "$HOME/.local/share/swiftly/env.sh"
+          swiftly install --use 6.4.3
+          echo "$HOME/.local/share/swiftly/bin" >> "$GITHUB_PATH"
+      - name: Import the installed Xcode SDK and build the fixture
+        shell: bash
+        working-directory: qualification
+        run: bash ../private-ci/scripts/build-xcode-sdk.sh
+  cleanup:
+    needs: [source, build]
+    if: always() && needs.source.outputs.sdk-artifact-id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Remove the transferred SDK from private artifact storage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.source.outputs.sdk-artifact-id }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/${ARTIFACT_ID:?}"
