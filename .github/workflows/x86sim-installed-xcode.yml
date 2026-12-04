@@ -8,6 +8,8 @@ jobs:
     if: github.event.repository.private
     runs-on: xcode-27
     timeout-minutes: 8
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     outputs:
       package-artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -20,7 +22,7 @@ jobs:
           grep -Fx 'Build version 27B52' "$RUNNER_TEMP/xcode-version.txt"
           [[ "$(uname -m)" == arm64 ]]
           mkdir "$RUNNER_TEMP/input"
-          pkg="$(xcode-select -p)/../Resources/Packages/XcodeSystemResources.pkg"
+          pkg="$DEVELOPER_DIR/../Resources/Packages/XcodeSystemResources.pkg"
           pkgutil --check-signature "$pkg" | tee "$RUNNER_TEMP/package-signature.txt"
           grep -F 'Status: signed Apple Software' "$RUNNER_TEMP/package-signature.txt"
           cp "$pkg" "$RUNNER_TEMP/input/"
