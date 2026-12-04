@@ -34,7 +34,6 @@ case "$TOOL" in
     "$xcross" --version
     /usr/bin/time -v "$xcross" setup
     /usr/bin/time -v "$xcross" sdk install "$app"
-    "$xcross" sdk list
     cd fixtures/compose
     /usr/bin/time -v "$xcross" compose setup
     /usr/bin/time -v "$xcross" compose build --framework

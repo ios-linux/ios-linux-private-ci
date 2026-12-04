@@ -118,6 +118,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ needs.package.outputs.package-artifact-id }}
         run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/${ARTIFACT_ID:?}"
+      - name: Reclaim disk on the standard private-repository Ubuntu runner
+        shell: bash
+        run: |
+          {
+            df -h / /mnt
+            available_gib() { df -BG --output=avail /mnt | awk 'NR == 2 { sub(/G$/, ""); print }'; }
+            for unused in /usr/local/lib/android /opt/hostedtoolcache /usr/local/.ghcup /opt/ghc \
+              /usr/share/dotnet /usr/local/share/powershell /usr/share/swift /opt/az \
+              /opt/google/chrome /opt/microsoft/msedge /usr/local/share/chromium; do
+              [[ "$(available_gib)" -lt 46 ]] || break
+              if [[ -d "$unused" ]]; then
+                sudo du -sh "$unused"
+                sudo rm -rf -- "$unused"
+              fi
+            done
+            if [[ "$(available_gib)" -lt 46 ]]; then
+              docker image prune --all --force
+              sudo apt-get clean
+            fi
+            df -h / /mnt
+            test "$(available_gib)" -ge 46
+          } 2>&1 | tee "$RUNNER_TEMP/evidence/disk-preparation.txt"
       - name: Fetch and unpack iOS 27.2 build 24B8117 from Apple
         shell: bash
         run: /usr/bin/time -p x86sim runtime fetch 24B8117 2>&1 | tee "$RUNNER_TEMP/evidence/runtime-fetch.txt"
@@ -156,7 +178,16 @@ jobs:
           mkdir -p "$evidence"
           if command -v x86sim >/dev/null; then
             timeout 15 x86sim device list > "$evidence/device-list.txt" 2>&1 || true
-            timeout 15 x86sim --phone qualification logs --last 120 > "$evidence/device-log.txt" 2>&1 || true
+            timeout 15 x86sim --phone qualification logs > "$evidence/device-log-index.txt" 2>&1 || true
+            for label in launchd SpringBoard backboardd; do
+              timeout 15 x86sim --phone qualification logs "$label" > "$evidence/$label.txt" 2>&1 || true
+            done
+            device_path=$(x86sim device path qualification 2>/dev/null || true)
+            if [[ -n "$device_path" && -d "$device_path" ]]; then
+              find "$device_path" -type f -name '*.log' -printf '%p %s bytes\n' > "$evidence/log-files.txt"
+              timeout 15 x86sim --phone qualification ps --json > "$evidence/processes.json" 2>&1 || true
+              timeout 15 x86sim --phone qualification screenshot "$evidence/last-frame.png"                 > "$evidence/last-frame.txt" 2>&1 || true
+            fi
             timeout 15 x86sim stop qualification || true
           fi
           if [[ "${X86SIM_RESTORE_USERNS:-}" == 1 ]]; then
