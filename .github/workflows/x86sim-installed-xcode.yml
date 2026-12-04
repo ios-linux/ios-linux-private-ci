@@ -1,0 +1,170 @@
+name: x86Sim Ubuntu boot with installed Xcode 27.2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.event.repository.private
+    runs-on: xcode-27
+    timeout-minutes: 8
+    outputs:
+      package-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Stage the signed simulator component package
+        shell: bash
+        run: |
+          umask 077
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version.txt"
+          grep -Fx 'Xcode 27.2' "$RUNNER_TEMP/xcode-version.txt"
+          grep -Fx 'Build version 27B52' "$RUNNER_TEMP/xcode-version.txt"
+          [[ "$(uname -m)" == arm64 ]]
+          mkdir "$RUNNER_TEMP/input"
+          pkg="$(xcode-select -p)/../Resources/Packages/XcodeSystemResources.pkg"
+          pkgutil --check-signature "$pkg" | tee "$RUNNER_TEMP/package-signature.txt"
+          grep -F 'Status: signed Apple Software' "$RUNNER_TEMP/package-signature.txt"
+          cp "$pkg" "$RUNNER_TEMP/input/"
+          cd "$RUNNER_TEMP/input"
+          shasum -a 256 XcodeSystemResources.pkg | tee package.sha256
+          stat -f 'package_bytes=%z' XcodeSystemResources.pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: signed-simulator-package
+          path: ${{ runner.temp }}/input
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Remove the staged copy
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/input"
+  ubuntu:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: ios-linux/ios-linux-qualification
+          ref: 29409c7ea52c94e1e658ab3320e749ea2f60c92e
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: x86sim/x86sim
+          ref: 253294d6ad1b5229e86a62ac814f9c9d5d3422de
+          path: .deps/x86sim
+          sparse-checkout: |
+            ci
+            build/sdk
+          persist-credentials: false
+      - name: Prepare Ubuntu and install x86Sim v0.10.2
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/x86sim
+          {
+            uname -sm
+            df -h / /mnt
+            free -m
+            printf 'image=%s\n' "${ImageVersion:-unknown}"
+          } | tee "$RUNNER_TEMP/evidence/runner.txt"
+          export X86SIM_DATA=/mnt/x86sim/data
+          export X86SIM_CACHE=/mnt/x86sim/cache
+          export X86SIM_CI_DIR="$RUNNER_TEMP/x86sim-ci"
+          export X86SIM_APPLESIM="$X86SIM_DATA/applesim"
+          export X86SIM_NO_AUTO_AOT=1
+          export XDG_DATA_HOME=/mnt/x86sim/xdg
+          for name in X86SIM_DATA X86SIM_CACHE X86SIM_CI_DIR X86SIM_APPLESIM X86SIM_NO_AUTO_AOT XDG_DATA_HOME; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done
+          restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$restrict" && "$(cat "$restrict")" == 1 ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            echo 'X86SIM_RESTORE_USERNS=1' >> "$GITHUB_ENV"
+          fi
+          .deps/x86sim/ci/x86sim-ci.sh install v0.10.2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: signed-simulator-package
+          path: ${{ runner.temp }}/input
+      - name: Extract the simulator inputs with the upstream Linux extractor
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/input"
+          trap 'rm -rf "$RUNNER_TEMP/input"' EXIT
+          sha256sum --check package.sha256
+          /usr/bin/time -p env SHELL=/bin/bash "$X86SIM_CI_DIR/appimage/AppRun" shell -c \
+            'exec "$X86SIM_APP/tools/launcher/target/release/x86sim-ctl" xip applesim "$1" --out "$X86SIM_APPLESIM"' \
+            x86sim-package "$PWD/XcodeSystemResources.pkg" 2>&1 | tee "$RUNNER_TEMP/evidence/package-extraction.txt"
+          platform="$X86SIM_APPLESIM/Platforms/iphoneos"
+          for file in "$platform/Library/Frameworks/SimulatorHID.framework/SimulatorHID" \
+            "$platform/usr/libexec/CoreSimulatorBridge" \
+            "$platform/Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist"; do
+            test -s "$file"
+            file "$file"
+          done
+      - name: Remove the transferred component package from artifact storage
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.package.outputs.package-artifact-id }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/${ARTIFACT_ID:?}"
+      - name: Fetch and unpack iOS 27.2 build 24B8117 from Apple
+        shell: bash
+        run: /usr/bin/time -p x86sim runtime fetch 24B8117 2>&1 | tee "$RUNNER_TEMP/evidence/runtime-fetch.txt"
+      - name: Capture the iPhone 17 Pro home screen on Ubuntu
+        id: home
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/evidence"
+          "$X86SIM_CI_DIR/appimage/AppRun" aot setup check > "$evidence/setup-check.txt" 2>&1 || true
+          cat "$evidence/setup-check.txt"
+          /usr/bin/time -p x86sim device create --model 'iPhone 17 Pro' qualification 2>&1 | tee "$evidence/create.txt"
+          x86sim fidelity qualification fast
+          /usr/bin/time -p timeout 300 x86sim start qualification --wait 120 2>&1 | tee "$evidence/boot.txt"
+          /usr/bin/time -p timeout 620 x86sim --phone qualification wait home 600 2>&1 | tee "$evidence/home.txt"
+          x86sim --phone qualification screenshot "$evidence/home.png"
+      - name: Launch Settings and query native accessibility
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/evidence"
+          /usr/bin/time -p x86sim --phone qualification launch com.apple.Preferences 2>&1 | tee "$evidence/settings-launch.txt"
+          x86sim --phone qualification wait app 120
+          x86sim --phone qualification screenshot "$evidence/settings.png"
+          x86sim --phone qualification snapshot --json | tee "$evidence/settings-accessibility.json"
+          grep -i Settings "$evidence/settings-accessibility.json"
+      - name: Build, install, render and interact with the UIKit fixture
+        if: "!cancelled() && steps.home.outcome == 'success'"
+        shell: bash
+        run: |
+          test -s "$RUNNER_TEMP/evidence/home.png"
+          bash scripts/qualification/x86sim-uikit.sh qualification "$RUNNER_TEMP/evidence"
+      - name: Gather runtime diagnostics and restore Ubuntu settings
+        if: always()
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/evidence"
+          mkdir -p "$evidence"
+          if command -v x86sim >/dev/null; then
+            timeout 15 x86sim device list > "$evidence/device-list.txt" 2>&1 || true
+            timeout 15 x86sim --phone qualification logs --last 120 > "$evidence/device-log.txt" 2>&1 || true
+            timeout 15 x86sim stop qualification || true
+          fi
+          if [[ "${X86SIM_RESTORE_USERNS:-}" == 1 ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          fi
+          df -h / /mnt > "$evidence/finish.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ubuntu-boot-evidence
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: error
